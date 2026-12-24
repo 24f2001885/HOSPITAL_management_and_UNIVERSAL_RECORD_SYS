@@ -1,0 +1,27 @@
+# UHMS v2 pre-commit hooks (install: pre-commit install)
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.11.0
+    hooks:
+      - id: ruff
+        args: [--config, services/ai/pyproject.toml, --fix]
+        files: ^(services/ai|tests)/.*\.py$
+      - id: ruff-format
+        args: [--config, services/ai/pyproject.toml]
+        files: ^(services/ai|tests)/.*\.py$
+  - repo: https://github.com/sqlfluff/sqlfluff
+    rev: 3.3.1
+    hooks:
+      - id: sqlfluff-lint
+        args: [--config, .sqlfluff]
+        files: \.(sql)$
+        exclude: ^plandoc/

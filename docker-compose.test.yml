@@ -1,0 +1,160 @@
+# Test runners. *-deps containers may use the internet; *-test containers cannot.
+name: uhms-test
+
+networks:
+  offline:
+    internal: true
+
+volumes:
+  npm_cache: {}
+  api_modules: {}
+  hospital_modules: {}
+  platform_modules: {}
+  gomod: {}
+  gobuild: {}
+  lintcache: {}
+  ai_venv: {}
+
+services:
+  platform-db:
+    image: pgvector/pgvector:pg18
+    environment: { POSTGRES_USER: uhms_owner, POSTGRES_PASSWORD: test, POSTGRES_DB: platform_db }
+    volumes: ["./infra/db/init-platform.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro"]
+    tmpfs: ["/var/lib/postgresql"]
+    networks: [offline]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U uhms_owner -d platform_db"]
+      interval: 2s
+      retries: 30
+
+  identity-db:
+    image: postgres:18
+    environment: { POSTGRES_USER: identity_app, POSTGRES_PASSWORD: test, POSTGRES_DB: identity_db }
+    tmpfs: ["/var/lib/postgresql"]
+    networks: [offline]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U identity_app -d identity_db"]
+      interval: 2s
+      retries: 30
+
+  valkey:
+    image: valkey/valkey:9
+    networks: [offline]
+
+  api-deps:
+    image: node:24-bookworm
+    working_dir: /app
+    volumes: ["./apps/hospital-api:/app", "api_modules:/app/node_modules", "npm_cache:/root/.npm"]
+    environment: { HOST_UID: "${HOST_UID:-0}", HOST_GID: "${HOST_GID:-0}" }
+    command: >
+      sh -c 'npm install --no-audit --no-fund --prefer-offline &&
+      npx prisma version >/dev/null &&
+      { chown "$$HOST_UID:$$HOST_GID" package-lock.json 2>/dev/null || true; }'
+
+  api-test:
+    image: node:24-bookworm
+    working_dir: /app
+    volumes: ["./apps/hospital-api:/app", "api_modules:/app/node_modules"]
+    networks: [offline]
+    depends_on:
+      platform-db: { condition: service_healthy }
+      valkey: { condition: service_started }
+    environment:
+      APP_ENV: test
+      CHECKPOINT_DISABLE: "1"
+      HOST_UID: "${HOST_UID:-0}"
+      HOST_GID: "${HOST_GID:-0}"
+      MIGRATION_DATABASE_URL: postgresql://uhms_owner:test@platform-db:5432/platform_db
+      DATABASE_URL: postgresql://uhms_app_login:test@platform-db:5432/platform_db
+      EXCHANGE_DATABASE_URL: postgresql://uhms_exchange_login:test@platform-db:5432/platform_db
+      PATIENT_DATABASE_URL: postgresql://uhms_patient_login:test@platform-db:5432/platform_db
+      AUTH_DATABASE_URL: postgresql://uhms_auth_login:test@platform-db:5432/platform_db
+      PLATFORM_DATABASE_URL: postgresql://uhms_platform_login:test@platform-db:5432/platform_db
+      VALKEY_URL: redis://valkey:6379
+      IDENTITY_SERVICE_URL: http://identity.invalid
+    command: >
+      sh -c 'npx prisma generate && npx prisma migrate deploy && npm run lint &&
+      npm run format:check && npm run typecheck && npm test; rc=$$?;
+      chown -R "$$HOST_UID:$$HOST_GID" src/generated 2>/dev/null; exit $$rc'
+
+  identity-deps:
+    image: golang:1.27-bookworm
+    working_dir: /app
+    volumes: ["./services/identity-consent-go:/app", "gomod:/go/pkg/mod"]
+    environment: { HOST_UID: "${HOST_UID:-0}", HOST_GID: "${HOST_GID:-0}" }
+    command: >
+      sh -c 'go mod tidy && { chown "$$HOST_UID:$$HOST_GID" go.mod go.sum 2>/dev/null || true; }'
+
+  identity-lint:
+    image: golangci/golangci-lint:v2.16.0
+    working_dir: /app
+    volumes:
+      - ./services/identity-consent-go:/app
+      - gomod:/go/pkg/mod
+      - lintcache:/root/.cache
+    networks: [offline]
+    environment: { GOPROXY: "off", GOFLAGS: "-mod=readonly" }
+    command: sh -c 'golangci-lint fmt --diff && golangci-lint run ./...'
+
+  identity-test:
+    image: golang:1.27-bookworm
+    working_dir: /app
+    volumes:
+      - ./services/identity-consent-go:/app
+      - gomod:/go/pkg/mod
+      - gobuild:/root/.cache/go-build
+    networks: [offline]
+    depends_on:
+      identity-db: { condition: service_healthy }
+    environment:
+      APP_ENV: test
+      GOPROXY: "off"
+      GOFLAGS: "-mod=readonly"
+      TEST_DATABASE_URL: postgresql://identity_app:test@identity-db:5432/identity_db?sslmode=disable
+    command: >
+      sh -c 'test -z "$$(gofmt -l .)" && go vet ./... && go test -race -p 1 -count=1 ./...'
+
+  web-deps:
+    image: node:24-bookworm
+    working_dir: /repo
+    volumes:
+      - ./:/repo
+      - hospital_modules:/repo/apps/web-hospital/node_modules
+      - platform_modules:/repo/apps/web-platform/node_modules
+      - npm_cache:/root/.npm
+    environment: { HOST_UID: "${HOST_UID:-0}", HOST_GID: "${HOST_GID:-0}" }
+    command: >
+      sh -c 'set -e; for d in apps/web-hospital apps/web-platform; do
+      (cd $$d && npm install --no-audit --no-fund --prefer-offline);
+      chown "$$HOST_UID:$$HOST_GID" $$d/package-lock.json 2>/dev/null || true; done'
+
+  web-test:
+    image: node:24-bookworm
+    working_dir: /repo
+    volumes:
+      - ./:/repo
+      - hospital_modules:/repo/apps/web-hospital/node_modules
+      - platform_modules:/repo/apps/web-platform/node_modules
+    networks: [offline]
+    command: >
+      sh -c 'set -e; for d in apps/web-hospital apps/web-platform; do
+      (cd $$d && npm run lint && npm run format:check && npm run typecheck &&
+      npm test && npm run build -- --outDir /tmp/dist --emptyOutDir); done'
+
+  ai-deps:
+    image: python:3.13-slim-bookworm
+    working_dir: /repo
+    volumes: ["./:/repo", "ai_venv:/venv"]
+    command: >
+      sh -c 'python -m venv /venv && /venv/bin/pip install -q -r services/ai/requirements.txt'
+
+  ai-test:
+    image: python:3.13-slim-bookworm
+    working_dir: /repo
+    volumes: ["./:/repo", "ai_venv:/venv"]
+    networks: [offline]
+    environment: { PYTHONDONTWRITEBYTECODE: "1" }
+    command: >
+      sh -c '/venv/bin/ruff check --no-cache services/ai tests &&
+      /venv/bin/ruff format --no-cache --check services/ai tests &&
+      cd services/ai && /venv/bin/python -m pytest -p no:cacheprovider'
