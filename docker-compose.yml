@@ -1,0 +1,15 @@
+# FILE: docker-compose.yml
+# PROMPT FOR LLM IMPLEMENTATION:
+# (Implement this file, then DELETE this whole prompt block.)
+# Shared contract: docs/contracts/p0-api.md
+# 
+# Runtime stack used by "make e2e" (project uhms-e2e, env file .env.example). Services:
+# gateway (nginx, only published port), api, identity, ai, platform-db (pgvector pg18, mounting
+# infra/db/init-platform.sql), identity-db (postgres:18), valkey (valkey/valkey:9), web-hospital,
+# web-platform (NO web-public / patient web service), and one-shot api-migrate (db:deploy + db:seed),
+# identity-migrate, keygen (RSA key into a volume). Healthchecks everywhere so "up --wait" works;
+# dependents use service_completed_successfully. Pin images by digest once verified. No secrets in the file.
+# DEBUGGING: # LOG_LEVEL: debug
+# OFFLINE DOCKER TEST CASES:
+# - docker compose config -q passes
+# - up --wait reaches healthy

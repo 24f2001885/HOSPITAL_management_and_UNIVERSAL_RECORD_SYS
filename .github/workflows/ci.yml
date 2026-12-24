@@ -1,0 +1,14 @@
+# FILE: .github/workflows/ci.yml
+# PROMPT FOR LLM IMPLEMENTATION:
+# (Implement this file, then DELETE this whole prompt block.)
+# Shared contract: docs/contracts/p0-api.md
+# 
+# GitHub Actions on pushes to p0/** and main and on PRs:
+# - make test-* for the areas present (lint, format check, typecheck, unit, RLS isolation, conformance JSON)
+# - advisory sqlfluff lint on SQL migrations using .sqlfluff
+# - blocking check rejecting web-public, public_result, public_viewer, or demo flags in production builds
+# - make e2e on p0/integration and main
+# - Semgrep and Trivy scans. Pin actions by commit SHA.
+# DEBUGGING: # run: docker compose version
+# OFFLINE DOCKER TEST CASES:
+# - the workflow file passes YAML validation
