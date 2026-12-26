@@ -1,14 +1,159 @@
-# FILE: .github/workflows/ci.yml
-# PROMPT FOR LLM IMPLEMENTATION:
-# (Implement this file, then DELETE this whole prompt block.)
-# Shared contract: docs/contracts/p0-api.md
-# 
-# GitHub Actions on pushes to p0/** and main and on PRs:
-# - make test-* for the areas present (lint, format check, typecheck, unit, RLS isolation, conformance JSON)
-# - advisory sqlfluff lint on SQL migrations using .sqlfluff
-# - blocking check rejecting web-public, public_result, public_viewer, or demo flags in production builds
-# - make e2e on p0/integration and main
-# - Semgrep and Trivy scans. Pin actions by commit SHA.
-# DEBUGGING: # run: docker compose version
-# OFFLINE DOCKER TEST CASES:
-# - the workflow file passes YAML validation
+name: UHMS v2 CI
+
+on:
+  push:
+    branches:
+      - main
+      - "p0/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uhms-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy-and-sql:
+    name: Policy Guards & SQL Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@82c7e631bb3cdc910f68e0081d67478d79c6982d # v5.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Block removed patient-web artifacts and demo flags in production paths
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          forbidden = re.compile(
+              r"\b(web-public|public_result|public_viewer|DEMO_LOGIN|FAULT_INJECTION|TAMPER_TOGGLE)\b"
+          )
+          roots = ["apps", "services", "infra", "docker-compose.yml"]
+          comment_re = re.compile(r"^\s*(#|//|/\*|\*|--)")
+          hits = []
+
+          for root_name in roots:
+              root = pathlib.Path(root_name)
+              if not root.exists():
+                  continue
+              files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+              for path in files:
+                  parts = set(path.parts)
+                  if "tests" in parts or "test" in parts or "testdata" in parts:
+                      continue
+                  if path.suffix in {".png", ".jpg", ".ico", ".woff2", ".pdf"}:
+                      continue
+                  try:
+                      lines = path.read_text(encoding="utf-8").splitlines()
+                  except UnicodeDecodeError:
+                      continue
+                  for lineno, line in enumerate(lines, start=1):
+                      if comment_re.match(line):
+                          continue
+                      if forbidden.search(line):
+                          hits.append(f"{path}:{lineno}: {line.strip()}")
+
+          if hits:
+              print("ERROR: Forbidden patient-web or demo-only reference found:")
+              for h in hits:
+                  print(f"  {h}")
+              sys.exit(1)
+          print("Policy guard passed.")
+          PY
+
+      - name: Validate Compose config
+        if: hashFiles('docker-compose.yml') != ''
+        run: docker compose -p uhms-e2e --env-file .env.example -f docker-compose.yml config -q
+
+      - name: Advisory sqlfluff lint on SQL migrations
+        continue-on-error: true
+        run: |
+          dirs=""
+          for d in apps/hospital-api/prisma/migrations services/identity-consent-go/migrations; do
+            [ -d "$d" ] && dirs="$dirs $d"
+          done
+          if [ -z "$dirs" ]; then
+            echo "No SQL migration directories present yet."
+            exit 0
+          fi
+          pip install --quiet "sqlfluff==3.3.1"
+          sqlfluff lint --config .sqlfluff $dirs
+
+  component-tests:
+    name: Component Tests (${{ matrix.area }})
+    runs-on: ubuntu-latest
+    needs: policy-and-sql
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - area: abhishek
+            marker: services/ai/app/main.py
+            target: test-abhishek
+          - area: tripti
+            marker: apps/hospital-api/package.json
+            target: test-tripti
+          - area: harshlata
+            marker: services/identity-consent-go/go.mod
+            target: test-harshlata
+          - area: ayush
+            marker: apps/web-hospital/package.json
+            target: test-ayush
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run ${{ matrix.target }} when area is present
+        run: |
+          if [ ! -f "${{ matrix.marker }}" ]; then
+            echo "Area '${{ matrix.area }}' not seeded on this branch; skipping."
+            exit 0
+          fi
+          make ${{ matrix.target }}
+
+  e2e:
+    name: End-to-End Integration Suite
+    runs-on: ubuntu-latest
+    needs: component-tests
+    if: github.ref == 'refs/heads/p0/integration' || github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run full stack E2E tests
+        run: make e2e
+
+  security:
+    name: Semgrep & Trivy Scans
+    runs-on: ubuntu-latest
+    needs: policy-and-sql
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@82c7e631bb3cdc910f68e0081d67478d79c6982d # v5.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Run Semgrep SAST
+        run: |
+          pip install --quiet semgrep
+          semgrep scan --config auto --exclude plandoc --error
+
+      - name: Run Trivy filesystem vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          skip-dirs: plandoc
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
